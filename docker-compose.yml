@@ -1,0 +1,133 @@
+services:
+  # 1. MinIO (Storage)
+  minio:
+    image: minio/minio
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      MINIO_ROOT_USER: ${AWS_ACCESS_KEY_ID}
+      MINIO_ROOT_PASSWORD: ${AWS_SECRET_ACCESS_KEY}
+      MINIO_PORT_S3: ${MINIO_PORT_S3:-9000}
+      MINIO_PORT_WEB: ${MINIO_PORT_WEB:-9001}
+      MINIO_BROWSER_REDIRECT_URL: "http://localhost:${MINIO_PORT_WEB:-9001}"
+    command: server /data --address ":${MINIO_PORT_S3:-9000}" --console-address ":${MINIO_PORT_WEB:-9001}"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - ./mlflow_data:/database
+    networks:
+      - api-backend
+    
+  # 2. Automatically create the MLflow bucket
+  init-s3:
+    image: minio/mc
+    depends_on:
+      minio:
+        condition: service_healthy
+    networks:          # <--- Add these two lines
+      - api-backend
+    entrypoint: >
+      /bin/sh -c "
+      until (/usr/bin/mc alias set myminio http://minio:9000 ${AWS_ACCESS_KEY_ID} ${AWS_SECRET_ACCESS_KEY}) do echo 'Waiting for MinIO...' && sleep 1; done;
+      /usr/bin/mc mb --ignore-existing myminio/mlflow-bucket;
+      exit 0;
+      "
+
+  # 3. MLflow Tracking Server
+  mlflow:
+    image: ghcr.io/mlflow/mlflow
+    ports:
+      - "${MLFLOW_PORT:-5000}:${MLFLOW_PORT:-5000}"
+    environment:
+      - MINIO_PORT_S3=${MINIO_PORT_S3:-9000}
+      - MLFLOW_PORT=${MLFLOW_PORT:-5000}
+      - MLFLOW_S3_ENDPOINT_URL=http://minio:${MINIO_PORT_S3:-9000}
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+      - MLFLOW_S3_ENDPOINT_URL=http://minio:9000
+      - MLFLOW_S3_IGNORE_TLS=true
+      - MLFLOW_HTTP_HOST_VALIDATION_DISABLED=true
+    command: >
+      mlflow server
+      --backend-store-uri sqlite:////database/mlflow.db
+      --default-artifact-root s3://mlflow-bucket/
+      --host 0.0.0.0
+      --port ${MLFLOW_PORT:-5000}
+      --allowed-hosts "*"
+    depends_on:
+      minio:
+        condition: service_healthy
+    volumes:
+      - ./mlflow_data:/database
+    networks:
+      - api-backend
+
+  # 4. Training Service (The one you just asked for)
+  train:
+    build:
+      context: .
+      dockerfile: src/ml_factory/train/Dockerfile
+    environment:
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - MLFLOW_S3_ENDPOINT_URL=http://minio:9000
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+    depends_on:
+      mlflow:
+        condition: service_started # Wait for mlflow to at least start
+    networks:
+      - api-backend
+
+  # 5. FastAPI Backend
+  api:
+    build:
+      context: .
+      dockerfile: src/ml_factory/api/Dockerfile
+    ports:
+      - "${FASTAPI_PORT:-8000}:${FASTAPI_PORT:-8000}"
+    environment:
+      - FASTAPI_PORT=${FASTAPI_PORT:-8000}
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - MLFLOW_S3_ENDPOINT_URL=http://minio:9000
+      - AWS_ACCESS_KEY_ID=${AWS_ACCESS_KEY_ID}
+      - AWS_SECRET_ACCESS_KEY=${AWS_SECRET_ACCESS_KEY}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:${FASTAPI_PORT:-8000}/docs"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      - mlflow
+    networks:
+      - front-api
+      - api-backend
+
+  # 6. Streamlit Frontend
+  frontend:
+    build:
+      context: .
+      dockerfile: src/ml_factory/frontend/Dockerfile
+    ports:
+      - "${STREAMLIT_PORT:-8501}:${STREAMLIT_PORT:-8501}"
+    environment:
+      - FASTAPI_PORT=${FASTAPI_PORT:-8000}
+      - STREAMLIT_SERVER_PORT=${STREAMLIT_PORT:-8501}
+      - API_URL=http://api:${FASTAPI_PORT:-8000}
+    depends_on:
+      - api
+    networks:
+      - front-api
+
+volumes:
+  minio_data:  
+  mlflow_data:
+
+networks:
+  front-api:
+    driver: bridge
+  api-backend: 
+    driver: bridge
