@@ -1,0 +1,22 @@
+version: 1.0.0
+models:
+  - name: Qwen3 8
+    provider: ollama
+    model: qwen3:8b
+    contextLength: 2048
+    roles:
+      - chat
+  - name: Qwen2.5-Coder 1.5B
+    provider: ollama
+    model: qwen2.5-coder:1.5b
+    contextLength: 2048
+    roles:
+      - edit
+      - apply
+      - autocomplete
+      - rerank
+  - name: nomic-embed
+    provider: ollama
+    model: nomic-embed-text
+    roles:
+      - embed
